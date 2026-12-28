@@ -5295,10 +5295,11 @@ void main() {
 
   </script>
   <script>
-/* 6.11 跨年器增强层：
-   1) 512 枚原始金块按顺序逐枚出现、飞行、落位，5 秒整完成拼合；
-   2) “新块”作为独立的发光金块从旧 6 的方块中生长并飞到 7 的位置，
-      旧的 6 保持完整，不再因为方块提前离开而出现空洞或缺失。 */
+/* 6.11 跨年器增强层 v3：
+   1) 原始 512 枚金块逐枚出现、飞行、落位，5 秒整完成；
+   2) 末位 6 → 7 严格从上到下、整行切换，时间进度与北京时间同步；
+   3) 已转换的行由明亮的新金块完整呈现，未转换的行保留完整的 6；
+      零点之前绝不提前显示完整的 7，到 2027-01-01 00:00:00 最后一行的新块才落位。 */
 (function () {
   'use strict';
   var NY = window.__NY;
@@ -5308,9 +5309,11 @@ void main() {
 
   var origUpdate = stage.update.bind(stage);
   var origStart = stage.startAssembly.bind(stage);
-  var LAST_START = 384;
+  var FIRST_LAST = 384;
   var LAST_COUNT = 128;
+  var ROWS = 12;
   var FORWARD = 1.06;
+  var CREAM_TOP = 5.5;
   var overlayMat = stage.material.clone();
   overlayMat.color.setHex(0xffffff);
   overlayMat.emissive.setHex(0x512000);
@@ -5323,9 +5326,37 @@ void main() {
   overlay.instanceMatrix.setUsage(35048);
   overlay.frustumCulled = false;
   overlay.visible = false;
-  stage.cubes.forEach(function (cube, i) { if (i >= LAST_START) overlay.setColorAt(i - LAST_START, cube.goldSeven); });
+
+  // 新块（7）和旧块（6）分别按行分组。两组都由上到下排序。
+  var rowsNew = [];
+  var rowsOld = [];
+  var r;
+  for (r = 0; r < ROWS; r++) { rowsNew.push([]); rowsOld.push([]); }
+  for (var idx = 0; idx < LAST_COUNT; idx++) {
+    var cc = stage.cubes[FIRST_LAST + idx];
+    var rn = Math.max(0, Math.min(ROWS - 1, Math.round(CREAM_TOP - cc.seven.y)));
+    var ro = Math.max(0, Math.min(ROWS - 1, Math.round(CREAM_TOP - cc.six.y)));
+    rowsNew[rn].push(idx);
+    rowsOld[ro].push(idx);
+    overlay.setColorAt(idx, cc.goldSeven);
+  }
   if (overlay.instanceColor) overlay.instanceColor.needsUpdate = true;
   stage.group.add(overlay);
+
+  // 每一行新块的数量 [22,22,8,10,8,10,8,8,10,8,8,6]，总计 128。
+  var rowCum = [];
+  var sum = 0;
+  for (r = 0; r < ROWS; r++) { sum += rowsNew[r].length; rowCum.push(sum); }
+  var rowOfOldSlot = new Array(LAST_COUNT).fill(0);
+  for (r = 0; r < ROWS; r++) rowsOld[r].forEach(function (slot) { rowOfOldSlot[slot] = r; });
+
+  function rowsDoneFor(rawConverted) {
+    var done = 0;
+    // 仅当该行的最后一枚新块也到达蜕变计数时才整行切换；rawConverted<128 时最多完成 11 行。
+    while (done < ROWS && rawConverted >= rowCum[done]) done++;
+    return done;
+  }
+  function shownFor(done) { return done <= 0 ? 0 : rowCum[done - 1]; }
 
   var clamp01 = function (v) { return Math.max(0, Math.min(1, v)); };
   var easeInOutQuint = function (t) { return t < 0.5 ? 16 * t * t * t * t * t : 1 - Math.pow(-2 * t + 2, 5) / 2; };
@@ -5335,17 +5366,26 @@ void main() {
   var matrix = stage.mesh.instanceMatrix.array;
   var overlayMatrix = overlay.instanceMatrix.array;
 
-  var startM = 0;
-  var overlayShown = 0;
-  var overlayMorphs = new Map();
+  var initialRowsDone = 0;
+  var rowsDone = 0;
+  var rowMorph = null;
   var assemblyFly = new Array(LAST_COUNT).fill(null);
+  var lastUiCount = -1;
+  var countEl = document.getElementById('sevenCount');
+  var pips = document.querySelectorAll('.pip i');
 
   function hideAt(array, i) {
     var o = i * 16;
     for (var k = 0; k < 16; k++) array[o + k] = 0;
   }
-
   function hideOverlay(i) { hideAt(overlayMatrix, i); }
+
+  function syncCounter(count) {
+    // 主循环仍会按原始 0..128 计数刷新界面，因此这里每帧都以“真正已落稳的新块数”为准。
+    lastUiCount = count;
+    if (countEl) countEl.textContent = String(count);
+    pips.forEach(function (pip, i) { pip.style.width = (clamp01((count - i * 16) / 16) * 100).toFixed(2) + '%'; });
+  }
 
   function setOverlay(i, x, y, z, scale, quaternion) {
     dummy.position.set(x, y, z);
@@ -5355,21 +5395,37 @@ void main() {
     overlay.setMatrixAt(i, dummy.matrix);
   }
 
+  function hideConvertedOldRows(upToRow) {
+    // 旧 6 中已经让位给新 7 的行不再显示。
+    for (var rr = 0; rr < upToRow; rr++) {
+      var oldSlots = rowsOld[rr];
+      for (var k = 0; k < oldSlots.length; k++) hideAt(matrix, FIRST_LAST + oldSlots[k]);
+    }
+  }
+
   function fract(v) { return v - Math.floor(v); }
 
-  // The landing cadence: every original cube and every already-converted new cube
-  // joins the stream in a single-file queue and lands between 0.76 s and 5.00 s.
-  stage.startAssembly = function (now, converted) {
-    startM = Math.max(0, Math.min(LAST_COUNT, converted || 0));
-    origStart(now, startM);
+  stage.startAssembly = function (now, rawConverted) {
+    origStart(now, 0);
+    initialRowsDone = rowsDoneFor(rawConverted || 0);
+    rowsDone = initialRowsDone;
+    rowMorph = null;
+    assemblyFly = new Array(LAST_COUNT).fill(null);
+
+    // 待拼的最后一枚数字：已转换的行只拼新 7 的方块，未转换的行仍拼完整的旧 6。
+    // 每一行内部再从左到右排列，所以整枚末位也是自上而下逐行成形。
     var order = [];
-    for (var i = 0; i < LAST_START; i++) order.push({ base: i });
-    for (var j = 0; j < LAST_COUNT; j++) {
-      order.push({ base: LAST_START + j });
-      if (j < startM) order.push({ fresh: j });
+    for (var i = 0; i < FIRST_LAST; i++) order.push({ base: i });
+    for (var rr = 0; rr < ROWS; rr++) {
+      if (rr < initialRowsDone) {
+        var freshRow = rowsNew[rr];
+        for (var a = 0; a < freshRow.length; a++) order.push({ fresh: freshRow[a] });
+      } else {
+        var oldRow = rowsOld[rr];
+        for (var b = 0; b < oldRow.length; b++) order.push({ base: FIRST_LAST + oldRow[b] });
+      }
     }
     var n = order.length;
-    assemblyFly = new Array(LAST_COUNT).fill(null);
     for (var k = 0; k < n; k++) {
       var finish = 760 + 4240 * (k / (n - 1));
       var rnd = fract(Math.sin((k + 1) * 12.9898 + 6.11) * 43758.5453);
@@ -5383,8 +5439,7 @@ void main() {
         assemblyFly[item.fresh] = { begin: begin, duration: duration };
       }
     }
-    overlayShown = startM;
-    overlayMorphs.clear();
+    syncCounter(shownFor(initialRowsDone));
   };
 
   stage.update = function (state) {
@@ -5392,24 +5447,24 @@ void main() {
     var mode = state.mode;
 
     if (mode === 'assemble' || mode === 'main' || mode === 'zero') {
-      // Let the original renderer keep the complete, untouched 6 underneath.
+      // 原渲染器只负责前三枚 2、0、2 和完整的旧 6；新 7 由 overlay 接管。
       origUpdate(Object.assign({}, state, { converted: 0 }));
       var elapsed = Math.max(0, now - stage.assemblyStart);
 
       if (mode === 'assemble') {
         overlay.visible = true;
-        // The original cubes wait off-stage until their individual turn.
+        // 原始金块未轮到时不显示；旧 6 中已经转换的行也不参与本轮拼合。
         for (var b = 0; b < 512; b++) {
           var cubeB = stage.cubes[b];
+          if (b >= FIRST_LAST && rowOfOldSlot[b - FIRST_LAST] < initialRowsDone) { hideAt(matrix, b); continue; }
           if (elapsed < cubeB.delay) hideAt(matrix, b);
         }
         stage.mesh.instanceMatrix.needsUpdate = true;
 
-        // Already-converted new blocks are part of the five-second stream too.
         for (var i = 0; i < LAST_COUNT; i++) {
           var fly = assemblyFly[i];
           if (!fly || elapsed < fly.begin) { hideOverlay(i); continue; }
-          var cube = stage.cubes[LAST_START + i];
+          var cube = stage.cubes[FIRST_LAST + i];
           var local = clamp01((elapsed - fly.begin) / fly.duration);
           var e = easeInOutQuint(local);
           var arc = Math.sin(Math.PI * e);
@@ -5421,47 +5476,74 @@ void main() {
           setOverlay(i, x, y, z, cube.startScale + (1 - cube.startScale) * easeOutCubic(local), dummy.quaternion);
         }
         overlay.instanceMatrix.needsUpdate = true;
+        syncCounter(shownFor(initialRowsDone));
         return;
       }
 
       overlay.visible = true;
       if (mode === 'main') {
-        if (state.converted > overlayShown) {
-          for (var n = overlayShown; n < state.converted; n++) overlayMorphs.set(n, { start: now });
-          overlayShown = state.converted;
+        var rawConverted = state.converted;
+        // 时间进度达到某一行新块总数的门槛后，整行一起开始蜕变（行内从左到右快速点亮）。
+        if (!rowMorph && rowsDone < ROWS - 1 && rawConverted >= rowCum[rowsDone]) {
+          rowMorph = { row: rowsDone, start: now, duration: 760 };
         }
+        if (rowMorph) {
+          var row = rowMorph.row;
+          var rowElapsed = now - rowMorph.start;
+          if (rowElapsed >= rowMorph.duration) {
+            rowMorph = null;
+            rowsDone++;
+          }
+        }
+        // 已稳固的旧行退场；正在蜕变的那一行先保留旧 6，等新 7 整行落稳后再隐藏，绝不出现空洞。
+        hideConvertedOldRows(rowsDone);
+        stage.mesh.instanceMatrix.needsUpdate = true;
+
         for (var j = 0; j < LAST_COUNT; j++) {
-          var c = stage.cubes[LAST_START + j];
-          if (j >= overlayShown) { hideOverlay(j); continue; }
-          var active = overlayMorphs.get(j);
-          if (!active) { setOverlay(j, c.seven.x, c.seven.y, c.seven.z + FORWARD, 1); continue; }
-          var raw = clamp01((now - active.start) / c.morphDuration);
-          var ee = easeInOutCubic(raw);
-          var lift = Math.sin(Math.PI * ee);
-          var nx = c.six.x + (c.seven.x - c.six.x) * ee;
-          var ny = c.six.y + (c.seven.y - c.six.y) * ee + lift * (1.15 + Math.abs(c.morphArc.y) * 0.26);
-          var nz = c.six.z + (c.seven.z + FORWARD - c.six.z) * ee + lift * 2.15;
-          stage.axis.set(0.32, 1, 0.16).normalize();
-          dummy.quaternion.setFromAxisAngle(stage.axis, lift * 0.68);
-          setOverlay(j, nx, ny, nz, 0.48 + 0.52 * easeOutCubic(clamp01(raw * 2.6)), dummy.quaternion);
-          if (raw >= 1) overlayMorphs.delete(j);
+          var c = stage.cubes[FIRST_LAST + j];
+          var rowJ = Math.max(0, Math.min(ROWS - 1, Math.round(CREAM_TOP - c.seven.y)));
+          if (rowJ < rowsDone) {
+            setOverlay(j, c.seven.x, c.seven.y, c.seven.z + FORWARD, 1);
+          } else if (rowMorph && rowJ === rowMorph.row) {
+            var members = rowsNew[rowJ];
+            var posInRow = members.indexOf(j);
+            var frac = members.length > 1 ? posInRow / (members.length - 1) : 0;
+            // 每一枚新块从同一行的旧方块中生长出来，向右前方跃起，再落到 7 的对应位置。
+            var oldSlots = rowsOld[rowJ];
+            var origin = stage.cubes[FIRST_LAST + oldSlots[posInRow % oldSlots.length]].six;
+            var span = rowMorph.duration;
+            var delay = frac * 0.24 * span;
+            var tr = clamp01((now - rowMorph.start - delay) / (span - delay));
+            var te = easeInOutCubic(tr);
+            var lift = Math.sin(Math.PI * te);
+            var nx = origin.x + (c.seven.x - origin.x) * te + lift * c.morphArc.x * 0.45;
+            var ny = origin.y + (c.seven.y - origin.y) * te + lift * (0.82 + Math.abs(c.morphArc.y) * 0.36);
+            var nz = origin.z + (c.seven.z + FORWARD - origin.z) * te + lift * 2.05;
+            stage.axis.set(0.3, 1, 0.17).normalize();
+            dummy.quaternion.setFromAxisAngle(stage.axis, lift * 0.32);
+            setOverlay(j, nx, ny, nz, 0.54 + 0.46 * easeOutCubic(clamp01(tr * 2.4)), dummy.quaternion);
+          } else {
+            hideOverlay(j);
+          }
         }
         overlay.instanceMatrix.needsUpdate = true;
+        syncCounter(shownFor(rowsDone));
         return;
       }
 
-      // Zero o'clock: retire the old 6, the complete 7 made of new gold takes its place.
-      overlayShown = LAST_COUNT;
-      overlayMorphs.clear();
-      for (var h = LAST_START; h < 512; h++) hideAt(matrix, h);
+      // 2027-01-01 00:00:00：最后一行新块在此刻一次性落位，旧 6 全部退场，成为完整的 7。
+      rowsDone = ROWS;
+      rowMorph = null;
+      for (var h = FIRST_LAST; h < 512; h++) hideAt(matrix, h);
       stage.mesh.instanceMatrix.needsUpdate = true;
       var ze = state.zeroElapsed || 0;
       var pulse = 1 + 0.06 * Math.exp(-ze / 170) * (0.72 + 0.28 * Math.cos(ze * 0.04));
       for (var k2 = 0; k2 < LAST_COUNT; k2++) {
-        var c2 = stage.cubes[LAST_START + k2];
+        var c2 = stage.cubes[FIRST_LAST + k2];
         setOverlay(k2, c2.seven.x, c2.seven.y, c2.seven.z, pulse);
       }
       overlay.instanceMatrix.needsUpdate = true;
+      syncCounter(LAST_COUNT);
       return;
     }
 
@@ -5469,8 +5551,16 @@ void main() {
     origUpdate(state);
   };
 
-  window.__NY.overlayDebug = function () {
-    return { overlay: overlay, shown: overlayShown, startM: startM };
+  NY.overlayDebug = function () {
+    return {
+      overlay: overlay,
+      rowsDone: rowsDone,
+      rowMorph: rowMorph ? rowMorph.row : null,
+      shown: shownFor(rowsDone),
+      rowCum: rowCum.slice(),
+      rowCountsNew: rowsNew.map(function (a) { return a.length; }),
+      rowCountsOld: rowsOld.map(function (a) { return a.length; })
+    };
   };
 })();
 
